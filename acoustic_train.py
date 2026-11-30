@@ -118,7 +118,7 @@ def parse_args(argv=None):
     parser.add_argument("--early-stopping-patience", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
-        "--lr", "--learning-rate", dest="learning_rate", type=float, default=1e-4,
+        "--lr", "--learning-rate", dest="learning_rate", type=float, default=1e-8,
         help="AdamW learning rate (default: 1e-4).",
     )
     parser.add_argument("--weight-decay", type=float, default=1e-4)

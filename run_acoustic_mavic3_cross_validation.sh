@@ -16,7 +16,7 @@ mkdir -p "$RESULTS_DIR"
 
 for validation_sequence in "${VALIDATION_SEQUENCES[@]}"; do
     echo "Acoustic cross-validation fold: validation=${validation_sequence}, test=Mavic3"
-    "$PYTHON" acoustic_train.py \
+    CUDA_VISIBLE_DEVICES=1 "$PYTHON" acoustic_train.py \
         --model "$MODEL" \
         --repr "$REPRESENTATION" \
         --data-root "$DATA_ROOT" \
