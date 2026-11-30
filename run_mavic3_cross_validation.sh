@@ -14,7 +14,7 @@ mkdir -p "$RESULTS_DIR"
 
 for validation_sequence in "${VALIDATION_SEQUENCES[@]}"; do
     echo "Cross-validation fold: validation=${validation_sequence}, test=Mavic3"
-    CUDA_VISIBLE_DEVICES=1 "$PYTHON" rgb_train.py \
+    CUDA_VISIBLE_DEVICES=1 "$PYTHON" train.py \
         --model "$MODEL" \
         --data-root /home/lab/feng_home/data/MMAUD \
         --val "$validation_sequence" \
@@ -27,6 +27,4 @@ for validation_sequence in "${VALIDATION_SEQUENCES[@]}"; do
         --epochs 100 \
         "$@"
 done
-
-
 echo "All folds complete. Results: ${RESULTS_CSV}"
