@@ -161,8 +161,23 @@ python -m pip install -r requirements.txt
 ```
 
 Install the requirements after installing a PyTorch build appropriate for your
-platform. Model checkpoints are downloaded by their respective libraries on
-first use.
+platform. `torch` and `torchvision` are listed in `requirements.txt`, but keep
+their CUDA builds aligned with your installed NVIDIA driver/CUDA runtime.
+PyTorch implements the acoustic waveform, STFT, Mel, and MFCC preprocessing
+directly; separate `librosa` or `torchaudio` packages are not required.
+
+Mamba is Linux/CUDA-only. The Linux requirements add `causal-conv1d`,
+`mamba-ssm`, and the CUDA extension build tools. Configure `CUDA_HOME` and
+ensure a CUDA-enabled PyTorch build is active before installation. Windows
+and CPU-only environments install the remaining requirements but cannot use
+the `mamba` encoder:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda)"
+python -m pip install -r requirements.txt
+```
+
+Model checkpoints are downloaded by their respective libraries on first use.
 
 ## 7. Train
 

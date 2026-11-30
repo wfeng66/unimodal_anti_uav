@@ -1,8 +1,25 @@
 numpy
 scipy>=1.10
 Pillow
+
+# Shared PyTorch runtime and image/audio model support.
+torch>=2.1.0
+torchvision>=0.16.0
+
+# RGB checkpoints and pretrained transformers.
 ultralytics>=8.4.0
 transformers>=4.45.0
+safetensors>=0.4.0
+
+# Acoustic decoding and system/test utilities.
+miniaudio>=1.61
 psutil
 pytest
-miniaudio>=1.61
+
+# Mamba uses PyTorch-native FFT/STFT preprocessing, but the CUDA sequence kernel
+# is Linux-only. The markers keep installs usable on Windows and CPU-only Linux.
+packaging>=23.2; platform_system == "Linux" and platform_machine == "x86_64"
+ninja>=1.11.1; platform_system == "Linux" and platform_machine == "x86_64"
+setuptools>=65; platform_system == "Linux" and platform_machine == "x86_64"
+causal-conv1d>=1.4.0; platform_system == "Linux" and platform_machine == "x86_64"
+mamba-ssm>=2.2.4; platform_system == "Linux" and platform_machine == "x86_64"
