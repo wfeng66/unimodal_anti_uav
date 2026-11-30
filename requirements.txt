@@ -1,6 +1,8 @@
 numpy
+scipy>=1.10
 Pillow
 ultralytics>=8.4.0
 transformers>=4.45.0
 psutil
 pytest
+miniaudio>=1.61

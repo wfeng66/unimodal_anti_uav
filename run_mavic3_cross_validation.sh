@@ -14,7 +14,7 @@ mkdir -p "$RESULTS_DIR"
 
 for validation_sequence in "${VALIDATION_SEQUENCES[@]}"; do
     echo "Cross-validation fold: validation=${validation_sequence}, test=Mavic3"
-    CUDA_VISIBLE_DEVICES=1 "$PYTHON" train.py \
+    CUDA_VISIBLE_DEVICES=1 "$PYTHON" rgb_train.py \
         --model "$MODEL" \
         --data-root /home/lab/feng_home/data/MMAUD \
         --val "$validation_sequence" \

@@ -297,3 +297,92 @@ DOI: https://doi.org/10.1109/ICRA57147.2024.10610957
 
 The dataset is released under CC BY-NC-SA 4.0 according to the current dataset
 card. Check the dataset terms before redistribution or commercial use.
+
+## 12. Acoustic training
+
+`acoustic_train.py` trains 1D CNN, LSTM, or Mamba regressors from MMAUD V1's
+four timestamped audio streams. It keeps whole recordings separate between
+training, validation, and test, selects the checkpoint using validation loss,
+and evaluates the held-out test recording only after training. The separate
+`--model gcc-phat` mode performs direct TDOA multilateration without training a
+neural network.
+Use `--lr` (or `--learning-rate`) to set the AdamW learning rate; the default is
+`1e-4`.
+
+The extracted `AudioData` payloads are MP3 frames stored as `uint8` NumPy
+arrays. Their MPEG-1 Layer III headers identify a 48 kHz encoded rate; the
+paper reports 41.8 kHz, so the trainer decodes at the MP3 rate and resamples to
+41.8 kHz by default. Audio timestamps are ROS publication/record times, not
+exact first-sample capture timestamps. MP3 frames are decoded to mono per mic
+stream; the resulting model input has four mic channels. Decoded PCM is cached
+under `runs/mmaud_acoustic/audio_cache/`.
+
+The `--repr` option selects the model input representation (default:
+`gcc-phat`):
+
+| Value | Representation |
+|---|---|
+| `wave` | Four-channel waveform, patchified into 10 ms temporal tokens. |
+| `stft` | Log-magnitude STFT features. |
+| `mel` | Log-mel spectrogram features. |
+| `mfcc` | DCT coefficients from log-mel features. |
+| `gcc-phat` | Pairwise GCC-PHAT correlation features for the six mic pairs. |
+
+Example:
+
+```bash
+python acoustic_train.py \
+  --model 1dcnn \
+  --repr gcc-phat \
+  --val avata \
+  --test m300 \
+  --lr 0.0001 \
+  --epochs 100
+```
+
+Run the four validation folds with Mavic3 held out for testing:
+
+```bash
+bash run_acoustic_mavic3_cross_validation.sh
+```
+
+Set `MODEL=lstm` or `MODEL=mamba` to select another encoder, and
+`REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` to change the representation.
+Mamba uses the optional `mamba-ssm` package and requires a supported
+Linux/CUDA installation; it is imported only when `--model mamba` is selected.
+Use `--sample-rate` to override the default 41,800 Hz feature rate and
+`--window-seconds` to change the acoustic context window.
+
+Direct localization example:
+
+```bash
+python acoustic_train.py \
+  --model gcc-phat \
+  --repr gcc-phat \
+  --val avata \
+  --test m300
+```
+
+This mode timestamp-aligns the four waveform windows, estimates pairwise
+delays with GCC-PHAT, and uses the nominal four-microphone geometry from the
+MMAUD calibration CAD. Since the audio-channel-to-CAD mapping and the
+array-to-`leica_relative` transform are not published, it calibrates the
+channel mapping, channel timing offsets, and rigid transform independently for
+each validation and test recording. By default, the first 20% of each such
+recording is used for this calibration; these labeled samples are excluded
+from reported metrics. The requested fraction must provide at least six
+calibration samples and leave at least one scored sample, otherwise the run
+fails with an explanatory error. Change the fraction with
+`--calibration-fraction`. The calibration details are written beside the run
+configuration. Consequently, test metrics describe the remaining segment
+after per-recording calibration, not a fully zero-shot evaluation. `--model
+gcc-phat` defaults to 0.2-second windows and a 20 ms audio/label synchronization
+limit; override these with `--window-seconds` and `--max-sync-delta-ms`.
+It runs on CPU and does not create a trained checkpoint; the learned models
+can still use `--repr gcc-phat` as an input feature.
+The position solver rejects windows whose TDOA residual exceeds 0.2 m RMS.
+If it reaches its iteration limit below that threshold, the estimate is kept
+and the run records a warning and residual summary in the calibration file.
+Calibration residuals over 1 ms and rejected windows are also reported; a run
+with either condition is marked `completed_with_warnings`, and its metrics use
+only accepted scored windows.
