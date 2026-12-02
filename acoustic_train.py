@@ -301,6 +301,13 @@ class _EarlyStopping:
         return False, self.epochs_without_improvement >= self.patience
 
 
+def _release_cuda_memory(*objects):
+    for obj in objects:
+        del obj
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 @torch.no_grad()
 def _predict(model, loader, device, coord_mean, coord_std):
     model.eval()
@@ -308,8 +315,11 @@ def _predict(model, loader, device, coord_mean, coord_std):
     for audio, labels in loader:
         audio = audio.to(device, non_blocking=True)
         prediction = model(audio) * coord_std + coord_mean
-        predictions.append(prediction.cpu().numpy())
-        targets.append(labels.numpy())
+        predictions.append(prediction.detach().cpu().numpy())
+        targets.append(labels.detach().cpu().numpy())
+        del audio, prediction
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return np.concatenate(predictions), np.concatenate(targets)
 
 
@@ -327,6 +337,9 @@ def _measure_latency(model, dataset, device, warmup=10, runs=30):
         if device.type == "cuda":
             torch.cuda.synchronize()
         elapsed = time.perf_counter() - start
+    del sample
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return elapsed * 1000.0 / runs
 
 
@@ -985,17 +998,52 @@ def run_experiment(args, model_factory=create_acoustic_model):
             break
     training_time = time.perf_counter() - start_training
 
+    # Free AdamW state and train/val loaders before test inference. After long
+    # runs the allocator is fragmented and pin_memory + a full test batch can
+    # OOM even though per-epoch validation succeeded. Keep the restored best
+    # weights on the training device (GPU when used).
+    _release_cuda_memory(optimizer, train_loader, val_loader, criterion)
     saved = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model.load_state_dict(saved["model_state_dict"])
+    model.to(device)
+    del saved
+    model.eval()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     test_ds = _create_dataset(
         rows, packet_tables, args.test_split, args, cache_dir
     )
+    # Prefer a smaller eval batch under memory pressure; fall back to 1.
+    eval_batch_size = max(1, min(args.batch_size, 8))
     test_loader = _make_loader(
-        test_ds, args.batch_size, False, args.num_workers, device
+        test_ds, eval_batch_size, False, args.num_workers, device
     )
-    predictions, targets = _predict(
-        model, test_loader, device, coord_mean, coord_std
-    )
+    try:
+        predictions, targets = _predict(
+            model, test_loader, device, coord_mean, coord_std
+        )
+    except Exception as exc:
+        message = str(exc).lower()
+        is_cuda_oom = device.type == "cuda" and (
+            "out of memory" in message or "cudaerrormemoryallocation" in message
+        )
+        if not is_cuda_oom:
+            raise
+        print(
+            "Warning: CUDA OOM during test evaluation with "
+            f"batch_size={eval_batch_size}; retrying with batch_size=1."
+        )
+        _release_cuda_memory(test_loader)
+        test_loader = DataLoader(
+            test_ds,
+            batch_size=1,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=False,
+        )
+        predictions, targets = _predict(
+            model, test_loader, device, coord_mean, coord_std
+        )
     metrics = localization_metrics(predictions, targets)
     latency_ms = _measure_latency(model, test_ds, device)
     if device.type == "cuda":
