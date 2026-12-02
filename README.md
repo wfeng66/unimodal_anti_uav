@@ -315,14 +315,38 @@ card. Check the dataset terms before redistribution or commercial use.
 
 ## 12. Acoustic training
 
-`acoustic_train.py` trains 1D CNN, LSTM, or Mamba regressors from MMAUD V1's
-four timestamped audio streams. It keeps whole recordings separate between
-training, validation, and test, selects the checkpoint using validation loss,
-and evaluates the held-out test recording only after training. The separate
-`--model gcc-phat` mode performs direct TDOA multilateration without training a
-neural network.
+`acoustic_train.py` trains acoustic-to-3D regressors from MMAUD V1's four
+timestamped audio streams. It keeps whole recordings separate between training,
+validation, and test, selects the checkpoint using validation loss, and
+evaluates the held-out test recording only after training. The separate
+`--model gcc-phat` mode performs direct TDOA / hyperbolic multilateration
+without training a neural network. `--model svr` fits a classical multi-output
+SVR on MFCC features (CPU).
 Use `--lr` (or `--learning-rate`) to set the AdamW learning rate; the default is
 `1e-4`.
+
+`--model bilstm` ports the MMAUD `SpatialAudioYOLORegressor` BiLSTM backbone
+(Linear+LayerNorm+BiLSTM×8 → AxisDecouplingNeck → three YOLO-style axis heads)
+and keeps only the 3D location path. It forces `--repr mfcc` and defaults to the
+production MFCC recipe: 0.5 s windows, `n_fft=2048`, `hop_length=512`,
+`n_mels=128`, `n_mfcc=40`, with per-mic MFCC z-scoring estimated on the train
+loader before optimization.
+
+Additional table baselines (representation is forced to the matching default):
+
+| `--model` | Default `--repr` | Notes |
+|---|---|---|
+| `soundnet` | `wave` | SoundNet-style 1D CNN on raw 4-mic waveforms |
+| `wav2vec2` | `wave` | wav2vec 2.0 encoder + xyz head; optional `--pretrained` |
+| `seldnet` | `stft` | SELDNet-style CRNN on multichannel STFT |
+| `resnet` | `stft` | Spectrogram ResNet on multichannel STFT |
+| `panns` | `mel` | PANNs CNN14-style mel encoder |
+| `ast` | `mel` | Audio Spectrogram Transformer-style encoder; optional `--pretrained` |
+| `svr` | `mfcc` | sklearn multi-output RBF SVR (CPU) |
+| `mlp` | `gcc-phat` | MLP on multichannel GCC-PHAT / TDOA features |
+
+Mel+LSTM is already available as `--model lstm --repr mel`. Hyperbolic
+multilateration is `--model gcc-phat`.
 
 The extracted `AudioData` payloads are MP3 frames stored as `uint8` NumPy
 arrays. Their MPEG-1 Layer III headers identify a 48 kHz encoded rate; the
@@ -361,12 +385,38 @@ Run the four validation folds with Mavic3 held out for testing:
 bash run_acoustic_mavic3_cross_validation.sh
 ```
 
-Set `MODEL=lstm` or `MODEL=mamba` to select another encoder, and
-`REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` to change the representation.
+Set `MODEL` to any supported encoder (`1dcnn`, `lstm`, `bilstm`, `mamba`,
+`soundnet`, `wav2vec2`, `seldnet`, `resnet`, `panns`, `ast`, `svr`, `mlp`,
+`gcc-phat`), and `REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` when the model
+allows a free choice (`bilstm` and the table baselines force their matched
+representation).
 Mamba uses the optional `mamba-ssm` package and requires a supported
 Linux/CUDA installation; it is imported only when `--model mamba` is selected.
-Use `--sample-rate` to override the default 41,800 Hz feature rate and
-`--window-seconds` to change the acoustic context window.
+`scikit-learn` is required for `--model svr`. Use `--sample-rate` to override
+the default 41,800 Hz feature rate and `--window-seconds` to change the
+acoustic context window.
+
+BiLSTM example:
+
+```bash
+python acoustic_train.py \
+  --model bilstm \
+  --val avata \
+  --test m300 \
+  --lr 0.0001 \
+  --epochs 100
+```
+
+Table-baseline examples:
+
+```bash
+python acoustic_train.py --model soundnet --val avata --test m300
+python acoustic_train.py --model wav2vec2 --pretrained --val avata --test m300
+python acoustic_train.py --model seldnet --val avata --test m300
+python acoustic_train.py --model panns --val avata --test m300
+python acoustic_train.py --model svr --val avata --test m300
+python acoustic_train.py --model mlp --val avata --test m300
+```
 
 Direct localization example:
 

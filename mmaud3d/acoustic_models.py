@@ -242,6 +242,219 @@ class MambaAudioEncoder(nn.Module):
         return sequence.mean(dim=1)
 
 
+class ConvBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1):
+        super().__init__()
+        self.conv = nn.Conv2d(
+            in_channels, out_channels, kernel_size, stride, padding, bias=False
+        )
+        self.bn = nn.BatchNorm2d(out_channels)
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x):
+        return self.act(self.bn(self.conv(x)))
+
+
+class YOLOv8DecoupledHead(nn.Module):
+    """Global-pooled regressor used for one xyz axis."""
+
+    def __init__(self, in_channels, hidden_channels=128):
+        super().__init__()
+        self.stem = nn.Sequential(
+            ConvBlock(in_channels, hidden_channels, kernel_size=3, padding=1),
+            ConvBlock(hidden_channels, hidden_channels, kernel_size=3, padding=1),
+        )
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.reg_proj = nn.Linear(hidden_channels, 1)
+
+    def forward(self, x):
+        feat = self.stem(x)
+        feat_pooled = torch.flatten(self.pool(feat), 1)
+        return self.reg_proj(feat_pooled)
+
+
+class AxisDecouplingNeck(nn.Module):
+    def __init__(self, in_channels, out_channels=128):
+        super().__init__()
+        self.branch_x = nn.Sequential(
+            ConvBlock(in_channels, out_channels, kernel_size=1, padding=0),
+            ConvBlock(out_channels, out_channels, kernel_size=3, padding=1),
+        )
+        self.branch_y = nn.Sequential(
+            ConvBlock(in_channels, out_channels, kernel_size=1, padding=0),
+            ConvBlock(out_channels, out_channels, kernel_size=3, padding=1),
+        )
+        self.branch_z = nn.Sequential(
+            ConvBlock(in_channels, out_channels, kernel_size=1, padding=0),
+            ConvBlock(out_channels, out_channels, kernel_size=3, padding=1),
+        )
+
+    def forward(self, x):
+        return self.branch_x(x), self.branch_y(x), self.branch_z(x)
+
+
+class LSTMBackbone(nn.Module):
+    """Bidirectional LSTM over per-frame MFCC vectors (MMAUD SpatialAudio recipe)."""
+
+    def __init__(self, in_channels=4, n_features=40, embed_dim=256, num_levels=8):
+        super().__init__()
+        self.out_channels = embed_dim
+        self.input_proj = nn.Linear(in_channels * n_features, embed_dim)
+        self.input_norm = nn.LayerNorm(embed_dim)
+        self.lstm = nn.LSTM(
+            input_size=embed_dim,
+            hidden_size=embed_dim // 2,
+            num_layers=num_levels,
+            batch_first=True,
+            bidirectional=True,
+        )
+
+    def forward(self, x):
+        batch, _channels, _features, time_frames = x.shape
+        x = x.permute(0, 3, 1, 2).contiguous().view(batch, time_frames, -1)
+        x = self.input_norm(self.input_proj(x))
+        x, _ = self.lstm(x)
+        return x.transpose(1, 2).unsqueeze(2)
+
+
+class ChannelMFCCExtractor(nn.Module):
+    """Per-mic MFCC with shape (batch, 4, n_mfcc, time), matching the MMAUD recipe."""
+
+    def __init__(
+        self,
+        sample_rate=41_800,
+        n_fft=2_048,
+        hop_length=512,
+        n_mels=128,
+        n_mfcc=40,
+    ):
+        super().__init__()
+        if sample_rate < 1 or n_fft < 2 or hop_length < 1:
+            raise ValueError("sample_rate, n_fft, and hop_length must be positive.")
+        if n_mels < 1 or n_mfcc < 1 or n_mfcc > n_mels:
+            raise ValueError("Require 1 <= n_mfcc <= n_mels.")
+        self.sample_rate = sample_rate
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.n_mels = n_mels
+        self.n_mfcc = n_mfcc
+        self.register_buffer("window", torch.hann_window(n_fft))
+        self.register_buffer(
+            "mel_filterbank", _make_mel_filterbank(sample_rate, n_fft, n_mels)
+        )
+        self.register_buffer("dct", _make_dct(n_mfcc, n_mels))
+
+    def forward(self, audio):
+        if audio.ndim != 3 or audio.shape[1] != MIC_COUNT:
+            raise ValueError(
+                "Audio input must have shape (batch, 4 microphones, samples)."
+            )
+        batch, channels, length = audio.shape
+        if length < 1:
+            raise ValueError("Audio window must contain at least one sample.")
+        flat = audio.reshape(batch * channels, length)
+        # center=True mirrors librosa MFCC frame count: 1 + n_samples // hop.
+        spectrum = torch.stft(
+            flat,
+            n_fft=self.n_fft,
+            hop_length=self.hop_length,
+            win_length=self.n_fft,
+            window=self.window,
+            center=True,
+            return_complex=True,
+        ).abs()
+        spectrum = spectrum.reshape(batch, channels, self.n_fft // 2 + 1, -1)
+        mel = torch.einsum("mf,bcft->bcmt", self.mel_filterbank, spectrum)
+        log_mel = torch.log(mel.clamp_min(1e-6))
+        return torch.einsum("km,bcmt->bckt", self.dct, log_mel)
+
+
+class BiLSTMAcousticRegressor(nn.Module):
+    """Location-only SpatialAudio BiLSTM: MFCC → BiLSTM×8 → axis neck → xyz.
+
+    Classification / presence heads from the MMAUD fusion script are omitted so
+    the network targets 3D Leica-relative localization only. Heads emit the same
+    z-scored xyz space used by the other acoustic regressors; the training loop
+    denormalizes to metres.
+    """
+
+    def __init__(
+        self,
+        sample_rate=41_800,
+        n_fft=2_048,
+        hop_length=512,
+        n_mels=128,
+        n_mfcc=40,
+        hidden_size=128,
+        embed_dim=256,
+        num_levels=8,
+        **_unused,
+    ):
+        super().__init__()
+        self.model_name = "bilstm"
+        self.n_mfcc = n_mfcc
+        self.mfcc = ChannelMFCCExtractor(
+            sample_rate=sample_rate,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_mels=n_mels,
+            n_mfcc=n_mfcc,
+        )
+        self.backbone = LSTMBackbone(
+            in_channels=MIC_COUNT,
+            n_features=n_mfcc,
+            embed_dim=embed_dim,
+            num_levels=num_levels,
+        )
+        self.neck = AxisDecouplingNeck(
+            in_channels=self.backbone.out_channels, out_channels=hidden_size
+        )
+        self.head_x = YOLOv8DecoupledHead(
+            in_channels=hidden_size, hidden_channels=hidden_size
+        )
+        self.head_y = YOLOv8DecoupledHead(
+            in_channels=hidden_size, hidden_channels=hidden_size
+        )
+        self.head_z = YOLOv8DecoupledHead(
+            in_channels=hidden_size, hidden_channels=hidden_size
+        )
+        self.register_buffer("mfcc_mean", torch.zeros(1, MIC_COUNT, n_mfcc, 1))
+        self.register_buffer("mfcc_std", torch.ones(1, MIC_COUNT, n_mfcc, 1))
+
+    def set_mfcc_norm(self, mean, std):
+        mean_t = torch.as_tensor(mean, dtype=torch.float32, device=self.mfcc_mean.device)
+        std_t = torch.as_tensor(std, dtype=torch.float32, device=self.mfcc_std.device)
+        self.mfcc_mean.copy_(mean_t.view(1, MIC_COUNT, self.n_mfcc, 1))
+        self.mfcc_std.copy_(std_t.view(1, MIC_COUNT, self.n_mfcc, 1).clamp_min(1e-3))
+
+    @torch.no_grad()
+    def fit_mfcc_norm(self, loader, device, max_batches=32):
+        chunks = []
+        was_training = self.training
+        self.eval()
+        for batch_index, (audio, _targets) in enumerate(loader):
+            features = self.mfcc(audio.to(device, non_blocking=True))
+            chunks.append(features.detach().cpu())
+            if batch_index + 1 >= max_batches:
+                break
+        self.train(was_training)
+        if not chunks:
+            return
+        stacked = torch.cat(chunks, dim=0)
+        mean = stacked.mean(dim=(0, 3), keepdim=True)
+        std = stacked.std(dim=(0, 3), keepdim=True).clamp_min(1e-3)
+        self.set_mfcc_norm(mean, std)
+
+    def forward(self, audio):
+        features = self.mfcc(audio)
+        features = (features - self.mfcc_mean) / self.mfcc_std
+        shared = self.backbone(features)
+        feat_x, feat_y, feat_z = self.neck(shared)
+        return torch.cat(
+            (self.head_x(feat_x), self.head_y(feat_y), self.head_z(feat_z)), dim=1
+        )
+
+
 class AcousticRegressor(nn.Module):
     def __init__(
         self,
@@ -294,4 +507,13 @@ class AcousticRegressor(nn.Module):
 
 
 def create_acoustic_model(model_name, **kwargs):
+    if model_name == "bilstm":
+        return BiLSTMAcousticRegressor(**kwargs)
+    from mmaud3d.acoustic_table_models import TABLE_MODEL_NAMES, create_table_model
+
+    if model_name in TABLE_MODEL_NAMES:
+        return create_table_model(model_name, **kwargs)
+    kwargs.pop("embed_dim", None)
+    kwargs.pop("num_levels", None)
+    kwargs.pop("pretrained", None)
     return AcousticRegressor(model_name, **kwargs)

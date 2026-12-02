@@ -23,6 +23,7 @@ from mmaud3d.acoustic_data import (
     build_acoustic_rows,
 )
 from mmaud3d.acoustic_models import AudioRepresentation, create_acoustic_model
+from mmaud3d.acoustic_table_models import MODEL_DEFAULT_REPR, TABLE_MODEL_NAMES
 from mmaud3d.gcc_phat_localizer import (
     TdoaResidualError,
     calibrate_array_to_leica,
@@ -30,6 +31,15 @@ from mmaud3d.gcc_phat_localizer import (
     localize_tdoa,
 )
 from mmaud3d.metrics import coordinate_statistics, localization_metrics
+
+
+_MODEL_CHOICES = (
+    "1dcnn",
+    "lstm",
+    "bilstm",
+    "mamba",
+    "gcc-phat",
+) + TABLE_MODEL_NAMES
 
 
 CSV_FIELDS = [
@@ -53,7 +63,9 @@ def parse_args(argv=None):
         description="MMAUD V1 acoustic-to-3D-prism regression training"
     )
     parser.add_argument(
-        "--model", required=True, choices=("1dcnn", "lstm", "mamba", "gcc-phat")
+        "--model",
+        required=True,
+        choices=_MODEL_CHOICES,
     )
     parser.add_argument(
         "--repr",
@@ -118,11 +130,28 @@ def parse_args(argv=None):
     parser.add_argument("--early-stopping-patience", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument(
-        "--lr", "--learning-rate", dest="learning_rate", type=float, default=1e-8,
+        "--lr", "--learning-rate", dest="learning_rate", type=float, default=1e-4,
         help="AdamW learning rate (default: 1e-4).",
     )
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--hidden-size", type=int, default=128)
+    parser.add_argument(
+        "--lstm-layers",
+        type=int,
+        default=8,
+        help="BiLSTM depth for --model bilstm (MMAUD SpatialAudio default: 8).",
+    )
+    parser.add_argument(
+        "--embed-dim",
+        type=int,
+        default=256,
+        help="BiLSTM embedding width for --model bilstm (default: 256).",
+    )
+    parser.add_argument(
+        "--pretrained",
+        action="store_true",
+        help="Load pretrained wav2vec2 / AST weights when available.",
+    )
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--train-split", default="train")
@@ -134,12 +163,27 @@ def parse_args(argv=None):
     parser.add_argument("--coordinate-unit", default="m")
     parser.add_argument("--notes", default="")
     args = parser.parse_args(argv)
+    if args.model in MODEL_DEFAULT_REPR:
+        args.representation = MODEL_DEFAULT_REPR[args.model]
+    if args.model == "bilstm":
+        # MMAUD SpatialAudio production recipe: 0.5 s MFCC @ n_fft=2048 / hop=512.
+        args.representation = "mfcc"
+        if args.window_seconds is None:
+            args.window_seconds = 0.5
+        if args.hop_length is None:
+            args.hop_length = 512
+        if args.n_fft == parser.get_default("n_fft"):
+            args.n_fft = 2_048
+        if args.n_mels == parser.get_default("n_mels"):
+            args.n_mels = 128
     if args.max_sync_delta_ms is None:
         args.max_sync_delta_ms = 20.0 if args.model == "gcc-phat" else 100.0
     if args.window_seconds is None:
         args.window_seconds = 0.2 if args.model == "gcc-phat" else 1.0
     if args.epochs < 1 or args.batch_size < 1 or args.hidden_size < 1:
         parser.error("--epochs, --batch-size, and --hidden-size must be positive.")
+    if args.lstm_layers < 1 or args.embed_dim < 2 or args.embed_dim % 2:
+        parser.error("--lstm-layers must be positive and --embed-dim must be even.")
     if args.early_stopping_patience < 1:
         parser.error("--early-stopping-patience must be positive.")
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
@@ -164,6 +208,16 @@ def parse_args(argv=None):
         parser.error("--model gcc-phat requires --repr gcc-phat.")
     if args.model == "gcc-phat" and args.device == "cuda":
         parser.error("--model gcc-phat runs on CPU and does not use --device cuda.")
+    if args.model == "bilstm" and args.representation != "mfcc":
+        parser.error("--model bilstm requires --repr mfcc.")
+    if args.model in MODEL_DEFAULT_REPR and args.representation != MODEL_DEFAULT_REPR[args.model]:
+        parser.error(
+            f"--model {args.model} requires --repr {MODEL_DEFAULT_REPR[args.model]}."
+        )
+    if args.model == "svr" and args.device == "cuda":
+        parser.error("--model svr runs on CPU and does not use --device cuda.")
+    if args.pretrained and args.model not in ("wav2vec2", "ast"):
+        parser.error("--pretrained is only supported for --model wav2vec2 or ast.")
     return args
 
 
@@ -640,9 +694,161 @@ def run_gcc_phat_experiment(args):
     return row
 
 
+def _collect_svr_features(model, dataset):
+    features = []
+    targets = []
+    for index in range(len(dataset)):
+        audio, target = dataset[index]
+        features.append(model.extract_features(audio.unsqueeze(0))[0])
+        targets.append(target.numpy())
+    return np.asarray(features, dtype=np.float32), np.asarray(targets, dtype=np.float32)
+
+
+def run_svr_experiment(args, model_factory=create_acoustic_model):
+    set_seed(args.seed)
+    device = torch.device("cpu")
+    rows, counts, packet_tables = build_acoustic_rows(
+        args.data_root,
+        args.val,
+        args.test,
+        max_sync_delta_ms=args.max_sync_delta_ms,
+        window_seconds=args.window_seconds,
+        max_audio_gap_ms=args.max_audio_gap_ms,
+        train_split=args.train_split,
+        val_split=args.val_split,
+        test_split=args.test_split,
+    )
+    output_dir = Path(args.output_dir)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else output_dir / "audio_cache"
+    train_ds = _create_dataset(rows, packet_tables, args.train_split, args, cache_dir)
+    val_ds = _create_dataset(rows, packet_tables, args.val_split, args, cache_dir)
+    test_ds = _create_dataset(rows, packet_tables, args.test_split, args, cache_dir)
+
+    train_targets = np.asarray(
+        [sample.target for sample in train_ds.samples], dtype=np.float32
+    )
+    mean_np, std_np = coordinate_statistics(train_targets)
+    model_kwargs = {
+        "representation": args.representation,
+        "sample_rate": args.sample_rate,
+        "n_fft": args.n_fft,
+        "hop_length": args.hop_length,
+        "n_mels": args.n_mels,
+        "n_mfcc": args.n_mfcc,
+        "wave_patch_ms": args.wave_patch_ms,
+        "spatial_max_lag_ms": args.spatial_max_lag_ms,
+        "hidden_size": args.hidden_size,
+    }
+    model = model_factory(args.model, **model_kwargs).to(device)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results_csv = (
+        Path(args.results_csv)
+        if args.results_csv
+        else _default_results_csv(args.model, args.representation, args.test)
+    )
+    run_id = (
+        f"{args.model}_{args.representation}_"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_"
+        f"{uuid.uuid4().hex[:6]}"
+    )
+    checkpoint_path = output_dir / f"{run_id}_best.pt"
+    config_path = output_dir / f"{run_id}_config.json"
+    config = vars(args).copy()
+    config.update({
+        "device_used": "cpu",
+        "encoded_audio_sample_rate": MP3_SAMPLE_RATE,
+        "target_sample_rate": args.sample_rate,
+        "coordinate_mean_train_only": mean_np.tolist(),
+        "coordinate_std_train_only": std_np.tolist(),
+        "optimizer": "sklearn.svm.SVR",
+        "loss_function": "epsilon-SVR",
+        "modality": "acoustic",
+        "validation_sequences": args.val,
+        "test_sequences": args.test,
+        "sequence_split_sample_counts": counts,
+        "model_input_channels": 4,
+        "results_csv": str(results_csv),
+    })
+    config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+
+    start_training = time.perf_counter()
+    train_x, train_y = _collect_svr_features(model, train_ds)
+    train_y_norm = (train_y - mean_np) / std_np
+    model.fit(train_x, train_y_norm)
+    val_x, val_y = _collect_svr_features(model, val_ds)
+    val_pred = model.predict_numpy(val_x) * std_np + mean_np
+    val_metrics = localization_metrics(val_pred, val_y)
+    training_time = time.perf_counter() - start_training
+    torch.save({
+        "model_state_dict": model.state_dict(),
+        "model_name": args.model,
+        "representation": args.representation,
+        "coordinate_mean": mean_np.tolist(),
+        "coordinate_std": std_np.tolist(),
+        "config": config,
+        "val_metrics": val_metrics,
+    }, checkpoint_path)
+
+    test_x, test_y = _collect_svr_features(model, test_ds)
+    start_infer = time.perf_counter()
+    test_pred = model.predict_numpy(test_x) * std_np + mean_np
+    latency_ms = 1000.0 * (time.perf_counter() - start_infer) / max(len(test_ds), 1)
+    metrics = localization_metrics(test_pred, test_y)
+    row = {
+        "experiment_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "status": "completed",
+        "model_name": args.model,
+        "representation": args.representation,
+        "encoded_audio_sample_rate": MP3_SAMPLE_RATE,
+        "target_sample_rate": args.sample_rate,
+        "window_seconds": args.window_seconds,
+        **_hardware_info(device),
+        "epochs": 1,
+        "best_epoch": 1,
+        "learning_rate": "",
+        "batch_size": args.batch_size,
+        "optimizer": "sklearn.svm.SVR",
+        "weight_decay": "",
+        "loss_function": "epsilon-SVR",
+        "random_seed": args.seed,
+        "dataset_name": "MMAUD",
+        "dataset_version": args.dataset_version,
+        "modality": "acoustic",
+        "train_split": args.train_split,
+        "val_split": args.val_split,
+        "test_split": args.test_split,
+        "coordinate_frame": args.coordinate_frame,
+        "coordinate_unit": args.coordinate_unit,
+        "total_parameters": 0,
+        "trainable_parameters": 0,
+        "training_time_seconds": round(training_time, 4),
+        "inference_latency_ms": round(latency_ms, 4),
+        "inference_fps": round(1000.0 / latency_ms, 4) if latency_ms else "",
+        "peak_gpu_memory_allocated_gb": "",
+        "peak_gpu_memory_reserved_gb": "",
+        **metrics,
+        "train_samples": len(train_ds),
+        "val_samples": len(val_ds),
+        "test_samples": len(test_ds),
+        "config_path": str(config_path.resolve()),
+        "checkpoint_path": str(checkpoint_path.resolve()),
+        "notes": args.notes,
+    }
+    _append_csv(results_csv, row)
+    print("\nHeld-out test metrics (meters):")
+    for key, value in metrics.items():
+        print(f"  {key}: {value:.6f}")
+    print(f"\nCSV row appended to: {results_csv.resolve()}")
+    print(f"Best checkpoint: {checkpoint_path.resolve()}")
+    return row
+
+
 def run_experiment(args, model_factory=create_acoustic_model):
     if args.model == "gcc-phat":
         return run_gcc_phat_experiment(args)
+    if args.model == "svr":
+        return run_svr_experiment(args, model_factory=model_factory)
     if args.epochs < 1 or args.batch_size < 1:
         raise ValueError("epochs and batch-size must be positive.")
     set_seed(args.seed)
@@ -690,8 +896,13 @@ def run_experiment(args, model_factory=create_acoustic_model):
         "wave_patch_ms": args.wave_patch_ms,
         "spatial_max_lag_ms": args.spatial_max_lag_ms,
         "hidden_size": args.hidden_size,
+        "embed_dim": args.embed_dim,
+        "num_levels": args.lstm_layers,
+        "pretrained": args.pretrained,
     }
     model = model_factory(args.model, **model_kwargs).to(device)
+    if args.model == "bilstm" and hasattr(model, "fit_mfcc_norm"):
+        model.fit_mfcc_norm(train_loader, device)
     total_params = sum(parameter.numel() for parameter in model.parameters())
     trainable_params = sum(
         parameter.numel() for parameter in model.parameters() if parameter.requires_grad

@@ -15,7 +15,12 @@ from mmaud3d.acoustic_data import (
     build_acoustic_rows,
     parse_mp3_frame_header,
 )
-from mmaud3d.acoustic_models import AudioRepresentation, create_acoustic_model
+from mmaud3d.acoustic_models import (
+    AudioRepresentation,
+    BiLSTMAcousticRegressor,
+    create_acoustic_model,
+)
+from mmaud3d.acoustic_table_models import MODEL_DEFAULT_REPR, TABLE_MODEL_NAMES
 from mmaud3d.gcc_phat_localizer import (
     _BASE_MIC_POSITIONS,
     _MIC_PAIRS,
@@ -119,6 +124,18 @@ def test_parse_args_selects_representation_and_defaults_to_gcc_phat():
         "--val", "Avata", "--test", "Mavic3",
     ])
     assert args.representation == "mfcc"
+
+    bilstm_args = parse_args([
+        "--model", "bilstm",
+        "--val", "Avata", "--test", "Mavic3",
+    ])
+    assert bilstm_args.representation == "mfcc"
+    assert bilstm_args.window_seconds == 0.5
+    assert bilstm_args.n_fft == 2_048
+    assert bilstm_args.hop_length == 512
+    assert bilstm_args.n_mels == 128
+    assert bilstm_args.lstm_layers == 8
+    assert bilstm_args.embed_dim == 256
 
     direct_args = parse_args([
         "--model", "gcc-phat",
@@ -411,6 +428,85 @@ def test_acoustic_regressors_predict_xyz(model_name, representation):
 
     assert prediction.shape == (2, 3)
     assert torch.isfinite(prediction).all()
+
+
+def test_bilstm_regressor_predicts_xyz_from_channel_mfcc():
+    model = create_acoustic_model(
+        "bilstm",
+        sample_rate=8_000,
+        n_fft=256,
+        hop_length=128,
+        n_mels=16,
+        n_mfcc=8,
+        hidden_size=16,
+        embed_dim=32,
+        num_levels=2,
+    )
+    assert isinstance(model, BiLSTMAcousticRegressor)
+
+    audio = torch.randn(2, 4, 2_048)
+    prediction = model(audio)
+
+    assert prediction.shape == (2, 3)
+    assert torch.isfinite(prediction).all()
+    mfcc = model.mfcc(audio)
+    assert mfcc.shape[:3] == (2, 4, 8)
+    assert mfcc.shape[-1] == 1 + 2_048 // 128
+
+
+@pytest.mark.parametrize("model_name", TABLE_MODEL_NAMES)
+def test_parse_args_forces_table_model_representations(model_name):
+    args = parse_args([
+        "--model", model_name, "--val", "Avata", "--test", "Mavic3",
+    ])
+    assert args.representation == MODEL_DEFAULT_REPR[model_name]
+
+
+@pytest.mark.parametrize(
+    "model_name,extra",
+    [
+        ("soundnet", {}),
+        ("wav2vec2", {"compact": True}),
+        ("seldnet", {}),
+        ("resnet", {}),
+        ("panns", {}),
+        ("ast", {"embed_dim": 32, "num_heads": 2, "num_layers": 1, "patch_size": 8}),
+        ("mlp", {}),
+    ],
+)
+def test_table_neural_encoders_predict_xyz(model_name, extra):
+    model = create_acoustic_model(
+        model_name,
+        representation=MODEL_DEFAULT_REPR[model_name],
+        sample_rate=8_000,
+        n_fft=256,
+        hop_length=128,
+        n_mels=32,
+        n_mfcc=8,
+        spatial_max_lag_ms=1.0,
+        hidden_size=32,
+        **extra,
+    )
+    prediction = model(torch.randn(2, 4, 4_096))
+    assert prediction.shape == (2, 3)
+    assert torch.isfinite(prediction).all()
+
+
+def test_svr_encoder_fits_and_predicts_xyz():
+    model = create_acoustic_model(
+        "svr",
+        sample_rate=8_000,
+        n_fft=256,
+        hop_length=128,
+        n_mels=32,
+        n_mfcc=8,
+    )
+    features = np.random.randn(12, 64).astype(np.float32)
+    targets = np.random.randn(12, 3).astype(np.float32)
+    model.fit(features, targets)
+    prediction = model.predict_numpy(features[:2])
+    assert prediction.shape == (2, 3)
+    assert np.isfinite(prediction).all()
 
 
 def test_mamba_encoder_reports_optional_dependency_when_missing():
