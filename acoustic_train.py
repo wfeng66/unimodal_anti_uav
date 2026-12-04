@@ -23,7 +23,16 @@ from mmaud3d.acoustic_data import (
     build_acoustic_rows,
 )
 from mmaud3d.acoustic_models import AudioRepresentation, create_acoustic_model
-from mmaud3d.acoustic_table_models import MODEL_DEFAULT_REPR, TABLE_MODEL_NAMES
+from mmaud3d.acoustic_table_models import (
+    MODEL_DEFAULT_REPR,
+    SKLEARN_MODEL_NAMES,
+    TABLE_MODEL_NAMES,
+)
+
+_SKLEARN_TRAINING_META = {
+    "svr": ("sklearn.svm.SVR", "epsilon-SVR"),
+    "rf": ("sklearn.ensemble.RandomForestRegressor", "MSE"),
+}
 from mmaud3d.gcc_phat_localizer import (
     TdoaResidualError,
     calibrate_array_to_leica,
@@ -152,6 +161,12 @@ def parse_args(argv=None):
         action="store_true",
         help="Load pretrained wav2vec2 / AST weights when available.",
     )
+    parser.add_argument(
+        "--n-estimators",
+        type=int,
+        default=200,
+        help="Number of trees for --model rf (default: 200).",
+    )
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--train-split", default="train")
@@ -214,8 +229,12 @@ def parse_args(argv=None):
         parser.error(
             f"--model {args.model} requires --repr {MODEL_DEFAULT_REPR[args.model]}."
         )
-    if args.model == "svr" and args.device == "cuda":
-        parser.error("--model svr runs on CPU and does not use --device cuda.")
+    if args.model in SKLEARN_MODEL_NAMES and args.device == "cuda":
+        parser.error(
+            f"--model {args.model} runs on CPU and does not use --device cuda."
+        )
+    if args.n_estimators < 1:
+        parser.error("--n-estimators must be positive.")
     if args.pretrained and args.model not in ("wav2vec2", "ast"):
         parser.error("--pretrained is only supported for --model wav2vec2 or ast.")
     return args
@@ -707,7 +726,7 @@ def run_gcc_phat_experiment(args):
     return row
 
 
-def _collect_svr_features(model, dataset):
+def _collect_sklearn_features(model, dataset):
     features = []
     targets = []
     for index in range(len(dataset)):
@@ -717,9 +736,10 @@ def _collect_svr_features(model, dataset):
     return np.asarray(features, dtype=np.float32), np.asarray(targets, dtype=np.float32)
 
 
-def run_svr_experiment(args, model_factory=create_acoustic_model):
+def run_sklearn_experiment(args, model_factory=create_acoustic_model):
     set_seed(args.seed)
     device = torch.device("cpu")
+    optimizer_name, loss_name = _SKLEARN_TRAINING_META[args.model]
     rows, counts, packet_tables = build_acoustic_rows(
         args.data_root,
         args.val,
@@ -751,6 +771,8 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
         "wave_patch_ms": args.wave_patch_ms,
         "spatial_max_lag_ms": args.spatial_max_lag_ms,
         "hidden_size": args.hidden_size,
+        "n_estimators": args.n_estimators,
+        "random_state": args.seed,
     }
     model = model_factory(args.model, **model_kwargs).to(device)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -773,8 +795,8 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
         "target_sample_rate": args.sample_rate,
         "coordinate_mean_train_only": mean_np.tolist(),
         "coordinate_std_train_only": std_np.tolist(),
-        "optimizer": "sklearn.svm.SVR",
-        "loss_function": "epsilon-SVR",
+        "optimizer": optimizer_name,
+        "loss_function": loss_name,
         "modality": "acoustic",
         "validation_sequences": args.val,
         "test_sequences": args.test,
@@ -785,10 +807,10 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
     config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     start_training = time.perf_counter()
-    train_x, train_y = _collect_svr_features(model, train_ds)
+    train_x, train_y = _collect_sklearn_features(model, train_ds)
     train_y_norm = (train_y - mean_np) / std_np
     model.fit(train_x, train_y_norm)
-    val_x, val_y = _collect_svr_features(model, val_ds)
+    val_x, val_y = _collect_sklearn_features(model, val_ds)
     val_pred = model.predict_numpy(val_x) * std_np + mean_np
     val_metrics = localization_metrics(val_pred, val_y)
     training_time = time.perf_counter() - start_training
@@ -802,7 +824,7 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
         "val_metrics": val_metrics,
     }, checkpoint_path)
 
-    test_x, test_y = _collect_svr_features(model, test_ds)
+    test_x, test_y = _collect_sklearn_features(model, test_ds)
     start_infer = time.perf_counter()
     test_pred = model.predict_numpy(test_x) * std_np + mean_np
     latency_ms = 1000.0 * (time.perf_counter() - start_infer) / max(len(test_ds), 1)
@@ -821,9 +843,9 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
         "best_epoch": 1,
         "learning_rate": "",
         "batch_size": args.batch_size,
-        "optimizer": "sklearn.svm.SVR",
+        "optimizer": optimizer_name,
         "weight_decay": "",
-        "loss_function": "epsilon-SVR",
+        "loss_function": loss_name,
         "random_seed": args.seed,
         "dataset_name": "MMAUD",
         "dataset_version": args.dataset_version,
@@ -860,8 +882,8 @@ def run_svr_experiment(args, model_factory=create_acoustic_model):
 def run_experiment(args, model_factory=create_acoustic_model):
     if args.model == "gcc-phat":
         return run_gcc_phat_experiment(args)
-    if args.model == "svr":
-        return run_svr_experiment(args, model_factory=model_factory)
+    if args.model in SKLEARN_MODEL_NAMES:
+        return run_sklearn_experiment(args, model_factory=model_factory)
     if args.epochs < 1 or args.batch_size < 1:
         raise ValueError("epochs and batch-size must be positive.")
     set_seed(args.seed)

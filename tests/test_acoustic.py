@@ -492,14 +492,17 @@ def test_table_neural_encoders_predict_xyz(model_name, extra):
     assert torch.isfinite(prediction).all()
 
 
-def test_svr_encoder_fits_and_predicts_xyz():
+@pytest.mark.parametrize("model_name", ["svr", "rf"])
+def test_sklearn_mfcc_encoders_fit_and_predict_xyz(model_name):
     model = create_acoustic_model(
-        "svr",
+        model_name,
         sample_rate=8_000,
         n_fft=256,
         hop_length=128,
         n_mels=32,
         n_mfcc=8,
+        n_estimators=16,
+        random_state=0,
     )
     features = np.random.randn(12, 64).astype(np.float32)
     targets = np.random.randn(12, 3).astype(np.float32)
@@ -507,6 +510,12 @@ def test_svr_encoder_fits_and_predicts_xyz():
     prediction = model.predict_numpy(features[:2])
     assert prediction.shape == (2, 3)
     assert np.isfinite(prediction).all()
+
+
+def test_parse_args_rf_defaults_to_mfcc():
+    args = parse_args(["--model", "rf", "--val", "Avata", "--test", "Mavic3"])
+    assert args.representation == "mfcc"
+    assert args.n_estimators == 200
 
 
 def test_mamba_encoder_reports_optional_dependency_when_missing():

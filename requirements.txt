@@ -11,7 +11,7 @@ ultralytics>=8.4.0
 transformers>=4.45.0
 safetensors>=0.4.0
 
-# Acoustic decoding, classical SVR baseline, and system/test utilities.
+# Acoustic decoding, classical SVR/RF baselines, and system/test utilities.
 miniaudio>=1.61
 scikit-learn>=1.3
 psutil

@@ -5,7 +5,7 @@ Pairs from the method table (existing project methods are not duplicated here):
 * waveform → SoundNet, wav2vec 2.0
 * STFT → SELDNet, ResNet
 * Mel → PANNs (CNN14), AST
-* MFCC → SVR
+* MFCC → SVR, Random Forest
 * multichannel time difference (GCC-PHAT) → MLP
 
 Mel+LSTM and hyperbolic multilateration already exist as ``--model lstm`` /
@@ -31,8 +31,11 @@ TABLE_MODEL_NAMES = (
     "panns",
     "ast",
     "svr",
+    "rf",
     "mlp",
 )
+
+SKLEARN_MODEL_NAMES = ("svr", "rf")
 
 MODEL_DEFAULT_REPR = {
     "soundnet": "wave",
@@ -42,6 +45,7 @@ MODEL_DEFAULT_REPR = {
     "panns": "mel",
     "ast": "mel",
     "svr": "mfcc",
+    "rf": "mfcc",
     "mlp": "gcc-phat",
 }
 
@@ -566,8 +570,11 @@ class MLPAcousticRegressor(nn.Module):
         return self.head(self.encoder(self.representation(audio)))
 
 
-class SVRAcousticRegressor:
-    """Sklearn multi-output SVR over pooled MFCC features."""
+class _SklearnMFCCRegressor:
+    """Shared MFCC pooling + sklearn fit/predict interface for SVR and RF."""
+
+    model_name = "sklearn"
+    estimator_key = "estimator"
 
     def __init__(
         self,
@@ -576,18 +583,8 @@ class SVRAcousticRegressor:
         hop_length=None,
         n_mels=64,
         n_mfcc=40,
-        C=10.0,
-        epsilon=0.1,
         **_unused,
     ):
-        try:
-            from sklearn.multioutput import MultiOutputRegressor
-            from sklearn.svm import SVR
-        except ImportError as exc:
-            raise ImportError(
-                "SVR requires scikit-learn. Install requirements.txt first."
-            ) from exc
-        self.model_name = "svr"
         self.feature_extractor = ChannelSpectralExtractor(
             "mfcc",
             sample_rate=sample_rate,
@@ -596,9 +593,7 @@ class SVRAcousticRegressor:
             n_mels=n_mels,
             n_mfcc=n_mfcc,
         )
-        self.model = MultiOutputRegressor(
-            SVR(kernel="rbf", C=C, epsilon=epsilon, gamma="scale")
-        )
+        self.model = None
         self.is_fitted = False
         self._device = torch.device("cpu")
 
@@ -618,13 +613,13 @@ class SVRAcousticRegressor:
 
     def state_dict(self):
         return {
-            "svr": self.model,
+            self.estimator_key: self.model,
             "is_fitted": self.is_fitted,
             "feature_extractor": self.feature_extractor.state_dict(),
         }
 
     def load_state_dict(self, state):
-        self.model = state["svr"]
+        self.model = state.get(self.estimator_key, state.get("svr", state.get("rf")))
         self.is_fitted = bool(state.get("is_fitted", True))
         self.feature_extractor.load_state_dict(state["feature_extractor"])
 
@@ -647,7 +642,9 @@ class SVRAcousticRegressor:
 
     def predict_numpy(self, feature_matrix):
         if not self.is_fitted:
-            raise RuntimeError("SVR model must be fit before predict.")
+            raise RuntimeError(
+                f"{self.model_name.upper()} model must be fit before predict."
+            )
         return np.asarray(self.model.predict(feature_matrix), dtype=np.float32)
 
     def __call__(self, audio):
@@ -657,6 +654,81 @@ class SVRAcousticRegressor:
         features = self.extract_features(audio)
         prediction = self.predict_numpy(features)
         return torch.from_numpy(prediction)
+
+
+class SVRAcousticRegressor(_SklearnMFCCRegressor):
+    """Sklearn multi-output SVR over pooled MFCC features."""
+
+    model_name = "svr"
+    estimator_key = "svr"
+
+    def __init__(
+        self,
+        sample_rate=41_800,
+        n_fft=1_024,
+        hop_length=None,
+        n_mels=64,
+        n_mfcc=40,
+        C=10.0,
+        epsilon=0.1,
+        **_unused,
+    ):
+        try:
+            from sklearn.multioutput import MultiOutputRegressor
+            from sklearn.svm import SVR
+        except ImportError as exc:
+            raise ImportError(
+                "SVR requires scikit-learn. Install requirements.txt first."
+            ) from exc
+        super().__init__(
+            sample_rate=sample_rate,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_mels=n_mels,
+            n_mfcc=n_mfcc,
+        )
+        self.model = MultiOutputRegressor(
+            SVR(kernel="rbf", C=C, epsilon=epsilon, gamma="scale")
+        )
+
+
+class RFAcousticRegressor(_SklearnMFCCRegressor):
+    """Sklearn Random Forest regressor over pooled MFCC features."""
+
+    model_name = "rf"
+    estimator_key = "rf"
+
+    def __init__(
+        self,
+        sample_rate=41_800,
+        n_fft=1_024,
+        hop_length=None,
+        n_mels=64,
+        n_mfcc=40,
+        n_estimators=200,
+        max_depth=None,
+        random_state=42,
+        **_unused,
+    ):
+        try:
+            from sklearn.ensemble import RandomForestRegressor
+        except ImportError as exc:
+            raise ImportError(
+                "Random Forest requires scikit-learn. Install requirements.txt first."
+            ) from exc
+        super().__init__(
+            sample_rate=sample_rate,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            n_mels=n_mels,
+            n_mfcc=n_mfcc,
+        )
+        self.model = RandomForestRegressor(
+            n_estimators=int(n_estimators),
+            max_depth=max_depth,
+            random_state=int(random_state),
+            n_jobs=-1,
+        )
 
 
 def create_table_model(model_name, **kwargs):
@@ -679,4 +751,7 @@ def create_table_model(model_name, **kwargs):
     if model_name == "svr":
         kwargs.pop("pretrained", None)
         return SVRAcousticRegressor(**kwargs)
+    if model_name == "rf":
+        kwargs.pop("pretrained", None)
+        return RFAcousticRegressor(**kwargs)
     raise ValueError(f"Unsupported table acoustic model: {model_name!r}.")

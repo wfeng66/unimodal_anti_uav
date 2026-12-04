@@ -320,8 +320,8 @@ timestamped audio streams. It keeps whole recordings separate between training,
 validation, and test, selects the checkpoint using validation loss, and
 evaluates the held-out test recording only after training. The separate
 `--model gcc-phat` mode performs direct TDOA / hyperbolic multilateration
-without training a neural network. `--model svr` fits a classical multi-output
-SVR on MFCC features (CPU).
+without training a neural network. `--model svr` and `--model rf` fit classical
+multi-output SVR / Random Forest regressors on MFCC features (CPU).
 Use `--lr` (or `--learning-rate`) to set the AdamW learning rate; the default is
 `1e-4`.
 
@@ -343,6 +343,7 @@ Additional table baselines (representation is forced to the matching default):
 | `panns` | `mel` | PANNs CNN14-style mel encoder |
 | `ast` | `mel` | Audio Spectrogram Transformer-style encoder; optional `--pretrained` |
 | `svr` | `mfcc` | sklearn multi-output RBF SVR (CPU) |
+| `rf` | `mfcc` | sklearn Random Forest regressor (CPU); `--n-estimators` default 200 |
 | `mlp` | `gcc-phat` | MLP on multichannel GCC-PHAT / TDOA features |
 
 Mel+LSTM is already available as `--model lstm --repr mel`. Hyperbolic
@@ -386,15 +387,15 @@ bash run_acoustic_mavic3_cross_validation.sh
 ```
 
 Set `MODEL` to any supported encoder (`1dcnn`, `lstm`, `bilstm`, `mamba`,
-`soundnet`, `wav2vec2`, `seldnet`, `resnet`, `panns`, `ast`, `svr`, `mlp`,
+`soundnet`, `wav2vec2`, `seldnet`, `resnet`, `panns`, `ast`, `svr`, `rf`, `mlp`,
 `gcc-phat`), and `REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` when the model
 allows a free choice (`bilstm` and the table baselines force their matched
 representation).
 Mamba uses the optional `mamba-ssm` package and requires a supported
 Linux/CUDA installation; it is imported only when `--model mamba` is selected.
-`scikit-learn` is required for `--model svr`. Use `--sample-rate` to override
-the default 41,800 Hz feature rate and `--window-seconds` to change the
-acoustic context window.
+`scikit-learn` is required for `--model svr` and `--model rf`. Use
+`--sample-rate` to override the default 41,800 Hz feature rate and
+`--window-seconds` to change the acoustic context window.
 
 BiLSTM example:
 
@@ -415,6 +416,7 @@ python acoustic_train.py --model wav2vec2 --pretrained --val avata --test m300
 python acoustic_train.py --model seldnet --val avata --test m300
 python acoustic_train.py --model panns --val avata --test m300
 python acoustic_train.py --model svr --val avata --test m300
+python acoustic_train.py --model rf --val avata --test m300
 python acoustic_train.py --model mlp --val avata --test m300
 ```
 
