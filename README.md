@@ -388,9 +388,11 @@ bash run_acoustic_mavic3_cross_validation.sh
 
 Set `MODEL` to any supported encoder (`1dcnn`, `lstm`, `bilstm`, `mamba`,
 `soundnet`, `wav2vec2`, `seldnet`, `resnet`, `panns`, `ast`, `svr`, `rf`, `mlp`,
-`gcc-phat`), and `REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` when the model
-allows a free choice (`bilstm` and the table baselines force their matched
-representation).
+`gcc-phat`). For free-choice encoders (`1dcnn`, `lstm`, `mamba`), set
+`REPRESENTATION=wave|stft|mel|mfcc|gcc-phat` (or pass `--repr`); the CV script
+names `results/acoustic_${MODEL}_${REPRESENTATION}_...csv` from that effective
+representation. Table baselines and `bilstm` / `gcc-phat` force their matched
+representation for both training and the CSV filename (e.g. `soundnet` → `wave`).
 Mamba uses the optional `mamba-ssm` package and requires a supported
 Linux/CUDA installation; it is imported only when `--model mamba` is selected.
 `scikit-learn` is required for `--model svr` and `--model rf`. Use
